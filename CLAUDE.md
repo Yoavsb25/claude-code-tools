@@ -37,3 +37,7 @@ Install `dest` paths use `~/.claude/skills/<name>.md` convention.
 ## Skills
 
 Before modifying any skill in `tools/`, check `docs/superpowers/specs/` for the relevant design spec.
+
+## Public repo
+
+Test fixtures and examples use made-up figures and merchants, never data copied from real reports or exports.
