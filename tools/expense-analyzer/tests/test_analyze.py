@@ -70,3 +70,65 @@ def test_possibly_missing_pro_rates_and_skips_small_or_irregular():
     avg = {"Groceries": 400.0, "Bills": 30.0, "Trips": 150.0, "Eating out": 300.0}
     got = analyze.possibly_missing({"Groceries": 200.0, "Eating out": 280.0}, avg, 0.9)
     assert [c for c, _, _ in got] == ["Groceries"]
+
+
+WISE_HEADER = ("ID,Status,Direction,Created on,Finished on,Source name,Source amount (after fees),"
+               "Source currency,Target name,Target amount (after fees),Target currency,"
+               "Exchange rate,Category\n")
+
+
+def wise_csv(path, lines):
+    path.write_text(WISE_HEADER + "".join(line + "\n" for line in lines))
+    return path
+
+
+def test_wise_non_gbp_balance_uses_gbp_rate(tmp_path):
+    f = wise_csv(tmp_path / "march.csv", [
+        "CARD_TRANSACTION-1,COMPLETED,OUT,2026-03-10 12:00:00,2026-03-10 12:00:00,Us,"
+        "100.00,EUR,Trattoria Test,100.00,EUR,1.00,Eating out",
+        "CARD_TRANSACTION-2,COMPLETED,OUT,2026-03-11 12:00:00,2026-03-11 12:00:00,Us,"
+        "40.00,GBP,Grocer Test,40.00,GBP,1.00,Groceries",
+    ])
+    rates = {"EUR": [(date(2026, 3, 1), 1.25)]}
+    txs = analyze.load_transactions(str(f), "2026-03", rates=rates)
+    assert sorted(round(t["amount_gbp"], 2) for t in txs) == [40.0, 80.0]
+
+
+def test_wise_card_payment_on_month_end_counts_in_its_month(tmp_path):
+    wise_csv(tmp_path / "march.csv", [
+        "CARD_TRANSACTION-3,COMPLETED,OUT,2026-03-02 09:00:00,2026-03-02 09:00:00,Us,"
+        "10.00,GBP,Cafe Test,10.00,GBP,1.00,Eating out",
+    ])
+    april = wise_csv(tmp_path / "april.csv", [
+        "CARD_TRANSACTION-4,COMPLETED,OUT,2026-03-31 22:00:00,2026-04-01 08:00:00,Us,"
+        "25.00,GBP,Shop Test,25.00,GBP,1.00,Shopping",
+        "TRANSFER-5,COMPLETED,OUT,2026-03-31 20:00:00,2026-04-01 09:00:00,Us,"
+        "60.00,GBP,Landlord Test,60.00,GBP,1.00,Bills",
+    ])
+    march = analyze.load_transactions(str(tmp_path / "march.csv"), "2026-03", rates={})
+    assert {t["merchant"] for t in march} == {"Cafe Test", "Shop Test"}
+    apr = analyze.load_transactions(str(april), "2026-04", rates={})
+    assert {t["merchant"] for t in apr} == {"Landlord Test"}
+
+
+def test_wise_payment_split_across_balances_counts_both_parts(tmp_path):
+    f = wise_csv(tmp_path / "march.csv", [
+        "CARD_TRANSACTION-6,COMPLETED,OUT,2026-03-12 12:00:00,2026-03-12 12:00:00,Us,"
+        "20.00,EUR,Station Test,20.00,EUR,1.00,Transport",
+        "CARD_TRANSACTION-6,COMPLETED,OUT,2026-03-12 12:00:00,2026-03-12 12:00:00,Us,"
+        "8.00,GBP,Station Test,10.00,EUR,1.25,Transport",
+    ])
+    txs = analyze.load_transactions(str(f), "2026-03", rates={"EUR": [(date(2026, 3, 1), 1.25)]})
+    assert len(txs) == 1 and round(txs[0]["amount_gbp"], 2) == 24.0
+
+
+def test_wise_neighbour_refunds_stay_in_their_month(tmp_path):
+    june = wise_csv(tmp_path / "june.csv", [
+        "CARD_TRANSACTION-7,COMPLETED,OUT,2026-06-13 12:00:00,2026-06-13 12:00:00,Us,"
+        "20.00,GBP,Transit Test,20.00,GBP,1.00,Transport",
+    ])
+    wise_csv(tmp_path / "july.csv", [
+        "CARD_TRANSACTION-8,REFUNDED,IN,2026-07-16 12:00:00,2026-07-16 12:00:00,Transit Test,"
+        "20.00,GBP,Us,20.00,GBP,1.00,Transport",
+    ])
+    assert len(analyze.load_transactions(str(june), "2026-06", rates={})) == 1

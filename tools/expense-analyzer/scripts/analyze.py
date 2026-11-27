@@ -17,6 +17,7 @@ import sys
 import statistics
 from collections import defaultdict
 import calendar
+from bisect import bisect_right
 import re
 from datetime import date, datetime
 
@@ -33,15 +34,41 @@ def parse_date(s):
         return None
 
 
-def to_gbp(amount, currency, exchange_rate):
+def load_gbp_rates(db_path=None):
+    """Daily rates from the wealth-dashboard DB: {currency: [(date, units per GBP), ...]}."""
+    try:
+        conn = sqlite3.connect(f"file:{db_path or MONZO_DB}?mode=ro", uri=True)
+        try:
+            rows = conn.execute("SELECT date, quote, rate FROM fx_rates ORDER BY date").fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return {}
+    rates = defaultdict(list)
+    for day, quote, rate in rows:
+        rates[quote].append((parse_date(day), float(rate)))
+    return rates
+
+
+def to_gbp(amount, currency, on, rates, target_currency="", exchange_rate=None):
+    """Convert to GBP. Wise's "Exchange rate" is source->target, so it only helps when the
+    target is GBP; a EUR->EUR card payment has rate 1 and must use the day's GBP rate."""
     if currency == "GBP":
         return amount
-    try:
-        rate = float(exchange_rate)
-        if rate > 0:
-            return amount / rate
-    except (ValueError, TypeError):
-        pass
+    history = rates.get(currency)
+    if history:
+        dates = [d for d, _ in history]
+        i = max(bisect_right(dates, on) - 1, 0) if on else len(history) - 1
+        return amount / history[i][1]
+    if target_currency == "GBP":
+        try:
+            rate = float(exchange_rate)
+            if rate > 0:
+                return amount * rate
+        except (ValueError, TypeError):
+            pass
+    print(f"warning: no GBP rate for {currency}; counted {amount:.2f} {currency} as GBP",
+          file=sys.stderr)
     return amount
 
 
@@ -49,6 +76,41 @@ def load_all_rows(filepath):
     with open(filepath, newline="", encoding="utf-8-sig") as f:
         reader = csv.DictReader(f)
         return list(reader)
+
+
+def load_month_rows(filepath, month):
+    """Rows from this export plus the other transaction-history exports beside it.
+    Wise monthly exports go by completion date, so a card payment made on the last day of
+    a month can sit in the next month's file; borrowing those rows keeps it in its month."""
+    rows, seen = [], set()
+    paths = [filepath] + sorted(
+        p for p in glob.glob(os.path.join(os.path.dirname(os.path.abspath(filepath)), "*.csv"))
+        if os.path.abspath(p) != os.path.abspath(filepath))
+    for path in paths:
+        for row in load_all_rows(path):
+            if "Direction" not in row:
+                continue  # a statement export, not transaction history
+            day = wise_date(row)
+            if path != filepath and not (day and day.strftime("%Y-%m") == month):
+                continue  # only borrow a neighbour's rows that belong to this month
+            key = tuple(row.items())
+            if key not in seen:
+                seen.add(key)
+                rows.append(row)
+    return rows
+
+
+COMPLETION_DATED = ("TRANSFER", "DIRECT_DEBIT")  # their "Created on" is only the request
+
+
+def wise_date(row):
+    """The day a payment counts, matching the wealth dashboard: card and balance payments on
+    the day they were made, transfers and direct debits on the day they completed."""
+    created = parse_date(row.get("Created on", ""))
+    finished = parse_date(row.get("Finished on", ""))
+    if row.get("ID", "").startswith(COMPLETION_DATED):
+        return finished or created
+    return created or finished
 
 
 def find_refund_matcher(all_rows):
@@ -85,8 +147,9 @@ def find_refund_matcher(all_rows):
     return consume
 
 
-def load_transactions(filepath, month_filter=None):
-    all_rows = load_all_rows(filepath)
+def load_transactions(filepath, month_filter=None, rates=None):
+    all_rows = load_month_rows(filepath, month_filter) if month_filter else load_all_rows(filepath)
+    rates = load_gbp_rates() if rates is None else rates
     consume_refund = find_refund_matcher(all_rows)
 
     rows_by_id = defaultdict(list)
@@ -106,43 +169,32 @@ def load_transactions(filepath, month_filter=None):
         else:
             ungrouped.append(row)
 
-    transactions = []
-    for tx_id, group in rows_by_id.items():
-        gbp_rows = [r for r in group if r.get("Source currency", "") == "GBP"]
-        chosen = gbp_rows[0] if gbp_rows else group[0]
-        transactions.append(chosen)
-    transactions.extend(ungrouped)
-
     result = []
-    for row in transactions:
-        tx_date = parse_date(row.get("Finished on", "") or row.get("Created on", ""))
-        if month_filter and tx_date:
-            if tx_date.strftime("%Y-%m") != month_filter:
+    for group in list(rows_by_id.values()) + [[r] for r in ungrouped]:
+        # One payment can draw on two balances (e.g. EUR then GBP): one row each, same ID.
+        tx = None
+        for row in group:
+            tx_date = wise_date(row)
+            if month_filter and tx_date and tx_date.strftime("%Y-%m") != month_filter:
                 continue
-        try:
-            amount = float(row.get("Source amount (after fees)", 0) or 0)
-        except (ValueError, TypeError):
-            amount = 0.0
-        merchant = row.get("Target name", "Unknown").strip().strip('"')
-
-        if consume_refund(merchant, amount, tx_date):
-            continue
-
-        currency = row.get("Source currency", "GBP")
-        exchange_rate = row.get("Exchange rate", 1)
-        amount_gbp = to_gbp(amount, currency, exchange_rate)
-
-        if amount_gbp < 0.01:
-            continue
-
-        result.append({
-            "date": tx_date,
-            "merchant": row.get("Target name", "Unknown").strip().strip('"'),
-            "amount_gbp": amount_gbp,
-            "currency": currency,
-            "original_amount": amount,
-            "category": row.get("Category", "Uncategorized").strip() or "Uncategorized",
-        })
+            try:
+                amount = float(row.get("Source amount (after fees)", 0) or 0)
+            except (ValueError, TypeError):
+                amount = 0.0
+            merchant = row.get("Target name", "Unknown").strip().strip('"')
+            if consume_refund(merchant, amount, tx_date):
+                continue
+            currency = row.get("Source currency", "GBP")
+            amount_gbp = to_gbp(amount, currency, tx_date, rates,
+                                row.get("Target currency", ""), row.get("Exchange rate"))
+            if tx is None:
+                tx = {"date": tx_date, "merchant": merchant, "amount_gbp": 0.0,
+                      "currency": currency, "original_amount": 0.0,
+                      "category": row.get("Category", "Uncategorized").strip() or "Uncategorized"}
+            tx["amount_gbp"] += amount_gbp
+            tx["original_amount"] += amount
+        if tx and tx["amount_gbp"] >= 0.01:
+            result.append(tx)
 
     return result
 

@@ -49,8 +49,10 @@ Monzo (`monzo` source):
 Wise CSV:
 
 - Filters to `Direction=OUT` only (skips incoming transfers, rewards, currency conversions)
-- Deduplicates multi-currency rows for the same transaction (keeps GBP row when both EUR and GBP exist)
-- Converts non-GBP amounts to GBP using the exchange rate in the export
+- Sums a payment split across two balances (same ID, e.g. part EUR, part GBP) into one transaction
+- Converts non-GBP amounts with the day's GBP rate from the wealth dashboard DB (`fx_rates`); the export's own rate is source→target, so it's only used when the target is GBP
+- Dates card payments by when they were made and transfers/direct debits by when they completed, like the dashboard. With `--month`, it also borrows that month's rows from the other exports in the same folder (a payment made on the 31st can sit in next month's file)
+- Some month-end payments appear in no export at all. For exact Wise-era totals, the dashboard (`python -m wealth.reconcile`) is the reference
 - Skips `Money added`, `Rewards`, `General` categories (not real expenses)
 - Skips transactions under £0.01 (foreign currency rounding artifacts and zero-cost charges)
 - Flags large transactions (>£100) and anything ≥£50 AND >2× its category average
